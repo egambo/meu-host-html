@@ -1,0 +1,6 @@
+# Banco de estatísticas e uploads (dados de execução, não vão para o repo)
+stats.db
+stats.db-wal
+stats.db-shm
+uploads/
+__pycache__/
