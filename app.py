@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from urllib import request as urlrequest
 from urllib.parse import quote
 
-from flask import Flask, abort, jsonify, request, send_from_directory
+from flask import Flask, abort, jsonify, redirect, request, send_from_directory
 from markupsafe import escape
 from werkzeug.utils import safe_join
 
@@ -916,6 +916,15 @@ def stats_mapa():
         '<form method="get" action="/stats/mapa">'
         + ('<input type="hidden" name="token" value="%s">' % escape(token) if token else "")
         + '<select name="file" onchange="this.form.submit()">' + options + "</select></form>"
+        + ('<form method="post" action="/stats/apagar" '
+           'onsubmit="return confirm(\'Apagar esta página publicada e suas '
+           'estatísticas? Não tem volta.\')" style="margin:8px 0">'
+           '<input type="hidden" name="token" value="%s">'
+           '<input type="hidden" name="file" value="%s">'
+           '<button type="submit" style="background:#c0392b;color:white;'
+           'border:0;padding:8px 14px;border-radius:6px;cursor:pointer">'
+           "🗑️ Apagar esta página</button></form>"
+           % (escape(token), escape(filename)) if filename else "")
         + "<p class='muted'>" + str(total) + " visualizações localizadas no mapa"
         + (" · " + str(sem_local) + " sem localização" if sem_local else "")
         + ". Quanto mais quente, mais views daquela região.</p>"
@@ -947,6 +956,29 @@ def stats_mapa():
         "</script></body></html>"
     )
     return html
+
+
+@app.route("/stats/apagar", methods=["POST"])
+def stats_apagar():
+    # Exclui uma página publicada e suas estatísticas. Só com a chave.
+    token = request.form.get("token", "")
+    if not STATS_TOKEN or token != STATS_TOKEN:
+        abort(403)
+    filename = os.path.basename(request.form.get("file", ""))
+    if filename:
+        path = safe_join(UPLOAD_FOLDER, filename)
+        if path and os.path.isfile(path):
+            os.remove(path)
+        conn = _get_db()
+        try:
+            conn.execute("DELETE FROM views WHERE filename = ?", (filename,))
+            conn.execute(
+                "DELETE FROM page_events WHERE filename = ?", (filename,)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return redirect("/stats/pagina?token=" + quote(token))
 
 
 @app.route("/stats/pagina")
@@ -1146,6 +1178,15 @@ def stats_pagina():
         + '<input type="hidden" name="device" value="%s">' % device
         + '<input type="hidden" name="calor" value="%s">' % calor
         + '<select name="file" onchange="this.form.submit()">' + options + "</select></form>"
+        + ('<form method="post" action="/stats/apagar" '
+           'onsubmit="return confirm(\'Apagar esta página publicada e suas '
+           'estatísticas? Não tem volta.\')" style="margin:8px 0">'
+           '<input type="hidden" name="token" value="%s">'
+           '<input type="hidden" name="file" value="%s">'
+           '<button type="submit" style="background:#c0392b;color:white;'
+           'border:0;padding:8px 14px;border-radius:6px;cursor:pointer">'
+           "🗑️ Apagar esta página</button></form>"
+           % (escape(token), escape(filename)) if filename else "")
         + "<p>Calor por: " + " · ".join([
             calor_link("tempo", "Tempo de exibição"),
             calor_link("cliques", "Cliques"),
