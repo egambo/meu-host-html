@@ -77,6 +77,8 @@ def _get_db():
             section TEXT NOT NULL DEFAULT '',
             value REAL,
             count INTEGER NOT NULL DEFAULT 0,
+            sec_y REAL,
+            sec_h REAL,
             viewport_w INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL
         );
@@ -95,6 +97,9 @@ def _get_db():
         conn.execute(
             "ALTER TABLE page_events ADD COLUMN count INTEGER NOT NULL DEFAULT 0"
         )
+    if "sec_y" not in cols:
+        conn.execute("ALTER TABLE page_events ADD COLUMN sec_y REAL")
+        conn.execute("ALTER TABLE page_events ADD COLUMN sec_h REAL")
     conn.commit()
     return conn
 
@@ -319,12 +324,35 @@ TRACK_JS = """
   }
   window.addEventListener('scroll', onScroll, {passive: true});
   onScroll();
-  var secTime = {}, secStart = {}, secViews = {};
+  var secTime = {}, secStart = {}, secViews = {}, secEls = {};
   function secName(el) {
     var t = (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
     return t || el.id || el.tagName;
   }
   var secs = document.querySelectorAll('h1,h2,h3,section[id]');
+  secs.forEach(function (el) {
+    var n = secName(el);
+    if (!secEls[n]) secEls[n] = el;
+  });
+  // Território de cada seção: do seu topo até o topo da próxima seção
+  // (em percentual da altura da página), pra faixa de calor ficar no lugar certo.
+  function secTerritory() {
+    var h = docH() || 1, items = [];
+    Object.keys(secEls).forEach(function (name) {
+      var r = secEls[name].getBoundingClientRect();
+      items.push({name: name, top: r.top + window.scrollY});
+    });
+    items.sort(function (a, b) { return a.top - b.top; });
+    var out = {};
+    items.forEach(function (it, i) {
+      var end = i + 1 < items.length ? items[i + 1].top : h;
+      out[it.name] = {
+        y: +(100 * it.top / h).toFixed(1),
+        h: +(100 * Math.max(end - it.top, 0) / h).toFixed(1)
+      };
+    });
+    return out;
+  }
   if ('IntersectionObserver' in window && secs.length) {
     var io = new IntersectionObserver(function (entries) {
       var now = Date.now();
@@ -355,11 +383,15 @@ TRACK_JS = """
     var names = {};
     Object.keys(secTime).forEach(function (n) { names[n] = 1; });
     Object.keys(secViews).forEach(function (n) { names[n] = 1; });
+    var territory = secTerritory();
     Object.keys(names).forEach(function (name) {
       var secs = secTime[name] || 0, views = secViews[name] || 0;
       if (secs >= 1 || views > 0) {
+        var t = territory[name] || {};
         events.push({t: 'section', name: name,
-                     secs: +secs.toFixed(1), views: views});
+                     secs: +secs.toFixed(1), views: views,
+                     y: (t.y === undefined ? null : t.y),
+                     h: (t.h === undefined ? null : t.h)});
       }
     });
     secTime = {}; secViews = {};
@@ -427,18 +459,26 @@ def track(filename):
                 if kind == "click":
                     x, y = float(ev.get("x")), float(ev.get("y"))
                     if 0 <= x <= 100 and 0 <= y <= 100:
-                        rows.append((filename, session, "click", x, y, "", None, 0, vw, now))
+                        rows.append((filename, session, "click", x, y, "", None, 0, None, None, vw, now))
                 elif kind == "scroll":
                     depth = float(ev.get("depth"))
                     if 0 <= depth <= 100:
-                        rows.append((filename, session, "scroll", None, None, "", depth, 0, vw, now))
+                        rows.append((filename, session, "scroll", None, None, "", depth, 0, None, None, vw, now))
                 elif kind == "section":
                     name = str(ev.get("name", ""))[:120]
                     secs = float(ev.get("secs") or 0)
                     views = int(ev.get("views") or 0)
+                    sec_y = ev.get("y")
+                    sec_h = ev.get("h")
+                    sec_y = float(sec_y) if sec_y is not None else None
+                    sec_h = float(sec_h) if sec_h is not None else None
+                    if sec_y is not None and not 0 <= sec_y <= 100:
+                        sec_y = None
+                    if sec_h is not None and not 0 <= sec_h <= 100:
+                        sec_h = None
                     if name and 0 <= secs <= 86400 and 0 <= views <= 10000 \
                             and (secs > 0 or views > 0):
-                        rows.append((filename, session, "section", None, None, name, secs, views, vw, now))
+                        rows.append((filename, session, "section", None, None, name, secs, views, sec_y, sec_h, vw, now))
             except (TypeError, ValueError):
                 continue
         if rows:
@@ -446,8 +486,8 @@ def track(filename):
             try:
                 conn.executemany(
                     "INSERT INTO page_events (filename, session, kind, x_pct,"
-                    " y_pct, section, value, count, viewport_w, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " y_pct, section, value, count, sec_y, sec_h, viewport_w,"
+                    " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     rows,
                 )
                 conn.commit()
@@ -922,6 +962,10 @@ def stats_pagina():
     device = request.args.get("device", "todos")
     if device not in ("todos", "celular", "computador"):
         device = "todos"
+    # Calor por tempo de exibição (padrão) ou por cliques.
+    calor = request.args.get("calor", "tempo")
+    if calor not in ("tempo", "cliques"):
+        calor = "tempo"
     device_sql = {
         "todos": "",
         "celular": " AND viewport_w > 0 AND viewport_w < 768",
@@ -937,6 +981,7 @@ def stats_pagina():
         sessions = 0
         scroll_bands = []
         section_rows = []
+        heat_bands = []
         if filename:
             clicks = [
                 [r["x_pct"], r["y_pct"]]
@@ -987,6 +1032,28 @@ def stats_pagina():
                     (filename,),
                 ).fetchall()
             ]
+            # Faixas de calor por tempo de exibição: posição média de cada
+            # seção na página e tempo total que ficou na tela.
+            band_rows = conn.execute(
+                "SELECT section, AVG(sec_y) AS y, AVG(sec_h) AS h,"
+                " SUM(value) AS total, SUM(count) AS views FROM page_events"
+                " WHERE filename = ? AND kind = 'section' AND sec_y IS NOT NULL"
+                + device_sql
+                + " GROUP BY section ORDER BY y",
+                (filename,),
+            ).fetchall()
+            max_total = max([r["total"] or 0 for r in band_rows] or [0])
+            for r in band_rows:
+                total = r["total"] or 0
+                intensidade = (total / max_total) if max_total else 0
+                heat_bands.append({
+                    "section": r["section"],
+                    "y": round(r["y"], 1),
+                    "h": round(max(r["h"] or 0, 1.5), 1),
+                    "total": total,
+                    "views": r["views"] or 0,
+                    "alpha": round(0.10 + 0.55 * intensidade, 2),
+                })
     finally:
         conn.close()
 
@@ -997,11 +1064,52 @@ def stats_pagina():
     )
 
     def device_link(key, label):
-        qs = "?file=" + quote(filename) + "&device=" + key
+        qs = "?file=" + quote(filename) + "&device=" + key + "&calor=" + calor
         if token:
             qs += "&token=" + quote(token)
         style = "font-weight:bold" if device == key else ""
         return '<a href="/stats/pagina%s" style="%s">%s</a>' % (qs, style, label)
+
+    def calor_link(key, label):
+        qs = "?file=" + quote(filename) + "&device=" + device + "&calor=" + key
+        if token:
+            qs += "&token=" + quote(token)
+        style = "font-weight:bold" if calor == key else ""
+        return '<a href="/stats/pagina%s" style="%s">%s</a>' % (qs, style, label)
+
+    def fmt_tempo(secs):
+        secs = int(round(secs or 0))
+        if secs < 60:
+            return "%ds" % secs
+        return "%dmin %02ds" % (secs // 60, secs % 60)
+
+    bands_html = "".join(
+        '<div class="faixa" style="top:%.1f%%;height:%.1f%%;'
+        'background:linear-gradient(to bottom, rgba(255,60,0,0),'
+        ' rgba(255,60,0,%.2f) 18%%, rgba(255,60,0,%.2f) 82%%,'
+        ' rgba(255,60,0,0))">'
+        '<span class="faixa-rotulo">%s · %s de exibição · %d visualizações</span>'
+        "</div>"
+        % (b["y"], b["h"], b["alpha"], b["alpha"],
+           escape(b["section"][:60]), fmt_tempo(b["total"]), b["views"])
+        for b in heat_bands
+    )
+    if calor == "tempo":
+        overlay_html = bands_html or (
+            '<div class="faixa-vazia">Ainda sem dados de tempo por seção '
+            "nesta página. As faixas de calor aparecem conforme as visitas "
+            "acontecem.</div>"
+        )
+        resumo = (
+            str(sessions) + " sessões registradas. As faixas quentes mostram "
+            "as partes da página com mais tempo de exibição."
+        )
+    else:
+        overlay_html = '<canvas id="calor"></canvas>'
+        resumo = (
+            str(sessions) + " sessões · " + str(len(clicks))
+            + " cliques registrados. As manchas quentes mostram onde clicam."
+        )
 
     preview_url = "/view/" + quote(filename) + "?preview=1" if filename else ""
     html = (
@@ -1020,6 +1128,15 @@ def stats_pagina():
         " overflow: hidden; margin: 14px 0; background: white; }"
         " .wrap iframe { width: 100%; border: 0; display: block; }"
         " .wrap canvas { position: absolute; left: 0; top: 0; pointer-events: none; }"
+        " .faixa { position: absolute; left: 0; right: 0; pointer-events: none;"
+        " min-height: 22px; }"
+        " .faixa-rotulo { position: absolute; left: 8px; top: 4px;"
+        " background: rgba(180,30,0,0.85); color: white; font-size: 12px;"
+        " padding: 2px 8px; border-radius: 10px; max-width: 92%;"
+        " white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }"
+        " .faixa-vazia { position: absolute; left: 0; right: 0; top: 0;"
+        " background: rgba(255,243,205,0.95); color: #664d03; font-size: 14px;"
+        " padding: 10px 14px; }"
         "</style></head><body><div class='container'>"
         "<h1>🔥 Mapa de calor da página</h1>"
         '<p><a href="/stats' + token_qs + '">← Estatísticas</a> · '
@@ -1027,16 +1144,20 @@ def stats_pagina():
         '<form method="get" action="/stats/pagina">'
         + ('<input type="hidden" name="token" value="%s">' % escape(token) if token else "")
         + '<input type="hidden" name="device" value="%s">' % device
+        + '<input type="hidden" name="calor" value="%s">' % calor
         + '<select name="file" onchange="this.form.submit()">' + options + "</select></form>"
+        + "<p>Calor por: " + " · ".join([
+            calor_link("tempo", "Tempo de exibição"),
+            calor_link("cliques", "Cliques"),
+        ]) + "</p>"
         + "<p>Aparelho: " + " · ".join([
             device_link("todos", "Todos"),
             device_link("celular", "Celular"),
             device_link("computador", "Computador"),
         ]) + "</p>"
-        + "<p class='muted'>" + str(sessions) + " sessões · " + str(len(clicks))
-        + " cliques registrados. As manchas quentes mostram onde clicam.</p>"
+        + "<p class='muted'>" + resumo + "</p>"
         + ('<div class="wrap"><iframe id="pagina" src="' + preview_url + '"></iframe>'
-           '<canvas id="calor"></canvas></div>' if filename else
+           + overlay_html + "</div>" if filename else
            "<p>Nenhuma página publicada ainda.</p>")
         + "<h2>Até onde rolam</h2>"
         + _table(["Profundidade", "Sessões"], scroll_bands)
@@ -1052,16 +1173,18 @@ def stats_pagina():
         "const iframe = document.getElementById('pagina');"
         "const canvas = document.getElementById('calor');"
         "function desenhar() {"
-        "  if (!iframe || !canvas) return;"
+        "  if (!iframe) return;"
+        "  let h = 0;"
         "  try {"
         "    const doc = iframe.contentDocument;"
-        "    const h = Math.max(doc.documentElement.scrollHeight,"
-        "                       doc.body ? doc.body.scrollHeight : 0);"
+        "    h = Math.max(doc.documentElement.scrollHeight,"
+        "                 doc.body ? doc.body.scrollHeight : 0);"
         "    iframe.style.height = h + 'px';"
-        "    canvas.width = iframe.clientWidth; canvas.height = h;"
-        "    canvas.style.width = iframe.clientWidth + 'px';"
-        "    canvas.style.height = h + 'px';"
         "  } catch (e) { return; }"
+        "  if (!canvas) return;"
+        "  canvas.width = iframe.clientWidth; canvas.height = h;"
+        "  canvas.style.width = iframe.clientWidth + 'px';"
+        "  canvas.style.height = h + 'px';"
         "  const ctx = canvas.getContext('2d');"
         "  ctx.clearRect(0, 0, canvas.width, canvas.height);"
         "  const r = Math.max(24, canvas.width * 0.045);"
