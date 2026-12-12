@@ -544,7 +544,8 @@ def _storage_info():
 def stats():
     # Proteção opcional: defina STATS_TOKEN no ambiente para exigir
     # ?token=... na URL do painel.
-    if STATS_TOKEN and request.args.get("token") != STATS_TOKEN:
+    # Fechado por padrão: sem STATS_TOKEN definido, ninguém acessa.
+    if not STATS_TOKEN or request.args.get("token") != STATS_TOKEN:
         abort(403)
     token = request.args.get("token", "")
     token_qs = ("?token=" + quote(token)) if token else ""
@@ -738,9 +739,32 @@ def _geocode_city(conn, city, country):
     return (lat, lng)
 
 
+def _published_files(conn):
+    # Todas as páginas publicadas (disco ∪ já visualizadas), mais vistas
+    # primeiro. Sem isso, uma página recém-publicada e ainda sem views
+    # não aparece no seletor dos relatórios.
+    viewed = {
+        r["filename"]: r["n"]
+        for r in conn.execute(
+            "SELECT filename, COUNT(*) AS n FROM views GROUP BY filename"
+        ).fetchall()
+    }
+    try:
+        on_disk = [
+            f
+            for f in os.listdir(UPLOAD_FOLDER)
+            if os.path.isfile(os.path.join(UPLOAD_FOLDER, f))
+        ]
+    except Exception:
+        on_disk = []
+    names = set(on_disk) | set(viewed)
+    return sorted(names, key=lambda f: (-viewed.get(f, 0), f))
+
+
 @app.route("/stats/mapa")
 def stats_mapa():
-    if STATS_TOKEN and request.args.get("token") != STATS_TOKEN:
+    # Fechado por padrão: sem STATS_TOKEN definido, ninguém acessa.
+    if not STATS_TOKEN or request.args.get("token") != STATS_TOKEN:
         abort(403)
     token = request.args.get("token", "")
     token_qs = ("?token=" + quote(token)) if token else ""
@@ -748,13 +772,7 @@ def stats_mapa():
 
     conn = _get_db()
     try:
-        files = [
-            r["filename"]
-            for r in conn.execute(
-                "SELECT filename, COUNT(*) AS n FROM views"
-                " GROUP BY filename ORDER BY n DESC"
-            ).fetchall()
-        ]
+        files = _published_files(conn)
         where = "WHERE filename = ?" if filename else ""
         params = (filename,) if filename else ()
         # Views com coordenadas: agrupa por ponto (2 casas ≈ 1 km).
@@ -895,7 +913,8 @@ def stats_mapa():
 def stats_pagina():
     # Mapa de calor da página: cliques sobre a página real, profundidade
     # de rolagem e seções que prendem mais atenção.
-    if STATS_TOKEN and request.args.get("token") != STATS_TOKEN:
+    # Fechado por padrão: sem STATS_TOKEN definido, ninguém acessa.
+    if not STATS_TOKEN or request.args.get("token") != STATS_TOKEN:
         abort(403)
     token = request.args.get("token", "")
     token_qs = ("?token=" + quote(token)) if token else ""
@@ -911,13 +930,7 @@ def stats_pagina():
 
     conn = _get_db()
     try:
-        files = [
-            r["filename"]
-            for r in conn.execute(
-                "SELECT filename, COUNT(*) AS n FROM views"
-                " GROUP BY filename ORDER BY n DESC"
-            ).fetchall()
-        ]
+        files = _published_files(conn)
         if not filename and files:
             filename = files[0]
         clicks = []
