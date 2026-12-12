@@ -67,6 +67,21 @@ def _get_db():
             lng REAL,
             PRIMARY KEY (city, country)
         );
+        CREATE TABLE IF NOT EXISTS page_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filename TEXT NOT NULL,
+            session TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            x_pct REAL,
+            y_pct REAL,
+            section TEXT NOT NULL DEFAULT '',
+            value REAL,
+            count INTEGER NOT NULL DEFAULT 0,
+            viewport_w INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_events_filename_kind
+            ON page_events(filename, kind);
         """
     )
     # Migração: coordenadas para o mapa de calor (bancos antigos não têm).
@@ -75,6 +90,11 @@ def _get_db():
         if "lat" not in cols:
             conn.execute("ALTER TABLE %s ADD COLUMN lat REAL" % table)
             conn.execute("ALTER TABLE %s ADD COLUMN lng REAL" % table)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(page_events)")}
+    if "count" not in cols:
+        conn.execute(
+            "ALTER TABLE page_events ADD COLUMN count INTEGER NOT NULL DEFAULT 0"
+        )
     conn.commit()
     return conn
 
@@ -256,13 +276,186 @@ def upload_file():
         return jsonify({"url": url})
     return jsonify({"error": "Apenas arquivos HTML sao permitidos"}), 400
 
+# ---------------------------------------------------------------------------
+# Mapa de calor da página (cliques, rolagem e seções mais vistas)
+#
+# Um script leve é injetado nas páginas servidas em /view/<filename> e
+# envia eventos para /track/<filename>: posição dos cliques (em % da
+# página), profundidade máxima de rolagem por sessão e tempo de cada
+# seção (títulos/elementos com id) visível na tela. Nenhum dado pessoal
+# é coletado: só um id aleatório de sessão guardado no navegador.
+# ---------------------------------------------------------------------------
+
+TRACK_JS = """
+<script>
+(function () {
+  var file = %s;
+  var sid = null;
+  try {
+    sid = sessionStorage.getItem('mh_sid');
+    if (!sid) {
+      sid = Math.random().toString(36).slice(2) + Date.now().toString(36);
+      sessionStorage.setItem('mh_sid', sid);
+    }
+  } catch (e) { sid = 'sem-storage'; }
+  var queue = [];
+  function docH() {
+    return Math.max(document.documentElement.scrollHeight,
+                    document.body ? document.body.scrollHeight : 0);
+  }
+  document.addEventListener('click', function (e) {
+    var w = document.documentElement.clientWidth, h = docH();
+    if (w > 0 && h > 0) {
+      queue.push({t: 'click',
+                  x: +(100 * e.pageX / w).toFixed(2),
+                  y: +(100 * e.pageY / h).toFixed(2)});
+    }
+  }, true);
+  var maxDepth = 0;
+  function onScroll() {
+    var h = docH();
+    var d = h > 0 ? Math.min(100, 100 * (window.scrollY + window.innerHeight) / h) : 100;
+    if (d > maxDepth) maxDepth = d;
+  }
+  window.addEventListener('scroll', onScroll, {passive: true});
+  onScroll();
+  var secTime = {}, secStart = {}, secViews = {};
+  function secName(el) {
+    var t = (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
+    return t || el.id || el.tagName;
+  }
+  var secs = document.querySelectorAll('h1,h2,h3,section[id]');
+  if ('IntersectionObserver' in window && secs.length) {
+    var io = new IntersectionObserver(function (entries) {
+      var now = Date.now();
+      entries.forEach(function (en) {
+        var name = secName(en.target);
+        if (en.isIntersecting) {
+          if (!secStart[name]) {
+            secStart[name] = now;
+            // Cada vez que a seção entra na tela conta uma visualização.
+            secViews[name] = (secViews[name] || 0) + 1;
+          }
+        } else if (secStart[name]) {
+          secTime[name] = (secTime[name] || 0) + (now - secStart[name]) / 1000;
+          delete secStart[name];
+        }
+      });
+    }, {threshold: 0.4});
+    secs.forEach(function (el) { io.observe(el); });
+  }
+  function flush() {
+    var now = Date.now();
+    Object.keys(secStart).forEach(function (name) {
+      secTime[name] = (secTime[name] || 0) + (now - secStart[name]) / 1000;
+      secStart[name] = now;
+    });
+    var events = queue.splice(0, queue.length);
+    events.push({t: 'scroll', depth: +maxDepth.toFixed(1)});
+    var names = {};
+    Object.keys(secTime).forEach(function (n) { names[n] = 1; });
+    Object.keys(secViews).forEach(function (n) { names[n] = 1; });
+    Object.keys(names).forEach(function (name) {
+      var secs = secTime[name] || 0, views = secViews[name] || 0;
+      if (secs >= 1 || views > 0) {
+        events.push({t: 'section', name: name,
+                     secs: +secs.toFixed(1), views: views});
+      }
+    });
+    secTime = {}; secViews = {};
+    if (!events.length) return;
+    var payload = JSON.stringify({session: sid, vw: window.innerWidth, events: events});
+    var url = '/track/' + encodeURIComponent(file);
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon(url, new Blob([payload], {type: 'application/json'}));
+    } else if (window.fetch) {
+      fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'},
+                  body: payload, keepalive: true});
+    }
+  }
+  setInterval(flush, 10000);
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'hidden') flush();
+  });
+  window.addEventListener('pagehide', flush);
+})();
+</script>
+"""
+
+
 @app.route("/view/<filename>")
 def view_file(filename):
     path = safe_join(UPLOAD_FOLDER, filename)
     if path is None or not os.path.isfile(path):
         abort(404)
-    log_view(filename)
-    return send_from_directory(UPLOAD_FOLDER, filename)
+    # ?preview=1 é usado pelo relatório do mapa de calor: não registra
+    # view nem injeta o script, para não poluir as estatísticas.
+    preview = request.args.get("preview") == "1"
+    if not preview:
+        log_view(filename)
+    with open(path, "rb") as f:
+        content = f.read()
+    if not preview:
+        script = (TRACK_JS % json.dumps(filename)).encode("utf-8")
+        idx = content.lower().rfind(b"</body>")
+        if idx >= 0:
+            content = content[:idx] + script + content[idx:]
+        else:
+            content = content + script
+    return content, 200, {"Content-Type": "text/html; charset=utf-8"}
+
+
+@app.route("/track/<filename>", methods=["POST"])
+def track(filename):
+    path = safe_join(UPLOAD_FOLDER, filename)
+    if path is None or not os.path.isfile(path):
+        abort(404)
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        session = str(data.get("session", ""))[:64]
+        vw = int(data.get("vw") or 0)
+        events = data.get("events") or []
+        if not session or not isinstance(events, list):
+            return jsonify({"ok": False}), 400
+        now = datetime.now(timezone.utc).isoformat()
+        rows = []
+        for ev in events[:200]:
+            if not isinstance(ev, dict):
+                continue
+            kind = ev.get("t")
+            try:
+                if kind == "click":
+                    x, y = float(ev.get("x")), float(ev.get("y"))
+                    if 0 <= x <= 100 and 0 <= y <= 100:
+                        rows.append((filename, session, "click", x, y, "", None, 0, vw, now))
+                elif kind == "scroll":
+                    depth = float(ev.get("depth"))
+                    if 0 <= depth <= 100:
+                        rows.append((filename, session, "scroll", None, None, "", depth, 0, vw, now))
+                elif kind == "section":
+                    name = str(ev.get("name", ""))[:120]
+                    secs = float(ev.get("secs") or 0)
+                    views = int(ev.get("views") or 0)
+                    if name and 0 <= secs <= 86400 and 0 <= views <= 10000 \
+                            and (secs > 0 or views > 0):
+                        rows.append((filename, session, "section", None, None, name, secs, views, vw, now))
+            except (TypeError, ValueError):
+                continue
+        if rows:
+            conn = _get_db()
+            try:
+                conn.executemany(
+                    "INSERT INTO page_events (filename, session, kind, x_pct,"
+                    " y_pct, section, value, count, viewport_w, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception:
+        pass
+    return jsonify({"ok": True})
 
 
 # ---------------------------------------------------------------------------
@@ -354,7 +547,9 @@ def stats():
     if STATS_TOKEN and request.args.get("token") != STATS_TOKEN:
         abort(403)
     token = request.args.get("token", "")
-    mapa_link = "/stats/mapa" + (("?token=" + quote(token)) if token else "")
+    token_qs = ("?token=" + quote(token)) if token else ""
+    mapa_link = "/stats/mapa" + token_qs
+    pagina_link = "/stats/pagina" + token_qs
     conn = _get_db()
     try:
         total = conn.execute("SELECT COUNT(*) AS n FROM views").fetchone()["n"]
@@ -465,7 +660,8 @@ def stats():
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         "<style>" + css + "</style></head><body><div class='container'>"
         "<h1>📊 Estatísticas de visualização</h1>"
-        '<p><a href="/">← Voltar para o upload</a> · <a href="' + mapa_link + '">🔥 Mapa de calor</a></p>'
+        '<p><a href="/">← Voltar para o upload</a> · <a href="' + pagina_link + '">🔥 Mapa de calor da página</a>'
+        ' · <a href="' + mapa_link + '">🗺️ Mapa de onde visualizam</a></p>'
         "<div class='cards'>"
         "<div class='card'><b>" + str(total) + "</b>visualizações</div>"
         "<div class='card'><b>" + str(total_uniques) + "</b>visitantes únicos</div>"
@@ -642,7 +838,7 @@ def stats_mapa():
     ) or '<tr><td colspan="2">Nenhuma view localizada ainda.</td></tr>'
 
     html = (
-        "<!DOCTYPE html><html><head><title>Mapa de calor — Meu HTML Host</title>"
+        "<!DOCTYPE html><html><head><title>Mapa de onde visualizam — Meu HTML Host</title>"
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">'
         "<style>"
@@ -656,8 +852,9 @@ def stats_mapa():
         " th, td { border: 1px solid #ddd; padding: 8px; text-align: left; font-size: 14px; }"
         " th { background: #f0f0ff; } .muted { color: #666; font-size: 13px; }"
         "</style></head><body><div class='container'>"
-        "<h1>🔥 Mapa de calor das visualizações</h1>"
-        '<p><a href="/stats' + token_qs + '">← Voltar para as estatísticas</a></p>'
+        "<h1>🗺️ Mapa de onde visualizam</h1>"
+        '<p><a href="/stats' + token_qs + '">← Estatísticas</a> · '
+        '<a href="/stats/pagina' + token_qs + '">🔥 Mapa de calor da página</a></p>'
         '<form method="get" action="/stats/mapa">'
         + ('<input type="hidden" name="token" value="%s">' % escape(token) if token else "")
         + '<select name="file" onchange="this.form.submit()">' + options + "</select></form>"
@@ -689,6 +886,185 @@ def stats_mapa():
         "  });"
         "  map.fitBounds(pontos.map(p => [p.lat, p.lng]), { padding: [40, 40] });"
         "} else { map.setView([-14.2, -51.9], 4); }"
+        "</script></body></html>"
+    )
+    return html
+
+
+@app.route("/stats/pagina")
+def stats_pagina():
+    # Mapa de calor da página: cliques sobre a página real, profundidade
+    # de rolagem e seções que prendem mais atenção.
+    if STATS_TOKEN and request.args.get("token") != STATS_TOKEN:
+        abort(403)
+    token = request.args.get("token", "")
+    token_qs = ("?token=" + quote(token)) if token else ""
+    filename = request.args.get("file", "")
+    device = request.args.get("device", "todos")
+    if device not in ("todos", "celular", "computador"):
+        device = "todos"
+    device_sql = {
+        "todos": "",
+        "celular": " AND viewport_w > 0 AND viewport_w < 768",
+        "computador": " AND viewport_w >= 768",
+    }[device]
+
+    conn = _get_db()
+    try:
+        files = [
+            r["filename"]
+            for r in conn.execute(
+                "SELECT filename, COUNT(*) AS n FROM views"
+                " GROUP BY filename ORDER BY n DESC"
+            ).fetchall()
+        ]
+        if not filename and files:
+            filename = files[0]
+        clicks = []
+        sessions = 0
+        scroll_bands = []
+        section_rows = []
+        if filename:
+            clicks = [
+                [r["x_pct"], r["y_pct"]]
+                for r in conn.execute(
+                    "SELECT x_pct, y_pct FROM page_events"
+                    " WHERE filename = ? AND kind = 'click'" + device_sql
+                    + " ORDER BY id DESC LIMIT 5000",
+                    (filename,),
+                ).fetchall()
+            ]
+            sessions = conn.execute(
+                "SELECT COUNT(DISTINCT session) AS n FROM page_events"
+                " WHERE filename = ?" + device_sql,
+                (filename,),
+            ).fetchone()["n"]
+            depths = [
+                r["d"]
+                for r in conn.execute(
+                    "SELECT MAX(value) AS d FROM page_events"
+                    " WHERE filename = ? AND kind = 'scroll'" + device_sql
+                    + " GROUP BY session",
+                    (filename,),
+                ).fetchall()
+            ]
+            if depths:
+                for band in (25, 50, 75, 90, 100):
+                    reached = sum(1 for d in depths if d >= band - 0.5)
+                    scroll_bands.append(
+                        ("Chegaram a %d%% da página" % band,
+                         "%d de %d sessões (%d%%)" % (
+                             reached, len(depths),
+                             round(100 * reached / len(depths))))
+                    )
+            section_rows = [
+                (
+                    r["section"],
+                    r["views"],
+                    r["sessions"],
+                    ("%d%%" % round(100 * r["sessions"] / sessions)) if sessions else "-",
+                    "%.0fs" % (r["total"] / r["sessions"]) if r["sessions"] else "-",
+                    "%.0fs" % r["total"],
+                )
+                for r in conn.execute(
+                    "SELECT section, COUNT(DISTINCT session) AS sessions,"
+                    " SUM(count) AS views, SUM(value) AS total FROM page_events"
+                    " WHERE filename = ? AND kind = 'section'" + device_sql
+                    + " GROUP BY section ORDER BY views DESC, total DESC LIMIT 20",
+                    (filename,),
+                ).fetchall()
+            ]
+    finally:
+        conn.close()
+
+    options = "".join(
+        '<option value="%s"%s>%s</option>'
+        % (escape(f), " selected" if f == filename else "", escape(f))
+        for f in files
+    )
+
+    def device_link(key, label):
+        qs = "?file=" + quote(filename) + "&device=" + key
+        if token:
+            qs += "&token=" + quote(token)
+        style = "font-weight:bold" if device == key else ""
+        return '<a href="/stats/pagina%s" style="%s">%s</a>' % (qs, style, label)
+
+    preview_url = "/view/" + quote(filename) + "?preview=1" if filename else ""
+    html = (
+        "<!DOCTYPE html><html><head><title>Mapa de calor da página — Meu HTML Host</title>"
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        "<style>"
+        "body { font-family: Arial, sans-serif; margin: 20px; background: #f4f4f9; color: #222; }"
+        " .container { max-width: 1000px; margin: auto; padding: 24px; background: white;"
+        " border-radius: 10px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); }"
+        " a { color: #5C5CFF; text-decoration: none; }"
+        " select { font-size: 15px; padding: 8px; max-width: 100%; }"
+        " table { border-collapse: collapse; width: 100%; margin: 10px 0 25px 0; }"
+        " th, td { border: 1px solid #ddd; padding: 8px; text-align: left; font-size: 14px; }"
+        " th { background: #f0f0ff; } .muted { color: #666; font-size: 13px; }"
+        " .wrap { position: relative; border: 1px solid #ddd; border-radius: 8px;"
+        " overflow: hidden; margin: 14px 0; background: white; }"
+        " .wrap iframe { width: 100%; border: 0; display: block; }"
+        " .wrap canvas { position: absolute; left: 0; top: 0; pointer-events: none; }"
+        "</style></head><body><div class='container'>"
+        "<h1>🔥 Mapa de calor da página</h1>"
+        '<p><a href="/stats' + token_qs + '">← Estatísticas</a> · '
+        '<a href="/stats/mapa' + token_qs + '">🗺️ Mapa de onde visualizam</a></p>'
+        '<form method="get" action="/stats/pagina">'
+        + ('<input type="hidden" name="token" value="%s">' % escape(token) if token else "")
+        + '<input type="hidden" name="device" value="%s">' % device
+        + '<select name="file" onchange="this.form.submit()">' + options + "</select></form>"
+        + "<p>Aparelho: " + " · ".join([
+            device_link("todos", "Todos"),
+            device_link("celular", "Celular"),
+            device_link("computador", "Computador"),
+        ]) + "</p>"
+        + "<p class='muted'>" + str(sessions) + " sessões · " + str(len(clicks))
+        + " cliques registrados. As manchas quentes mostram onde clicam.</p>"
+        + ('<div class="wrap"><iframe id="pagina" src="' + preview_url + '"></iframe>'
+           '<canvas id="calor"></canvas></div>' if filename else
+           "<p>Nenhuma página publicada ainda.</p>")
+        + "<h2>Até onde rolam</h2>"
+        + _table(["Profundidade", "Sessões"], scroll_bands)
+        + "<h2>Seções mais visualizadas</h2>"
+        + _table(["Seção", "Vezes visualizada", "Sessões que viram",
+                  "% das sessões", "Tempo médio", "Tempo total"],
+                 section_rows)
+        + "<p class='muted'>Cliques, rolagem e tempo por seção são coletados "
+        "automaticamente nas páginas publicadas, sem dados pessoais. "
+        "Páginas antigas só passam a coletar a partir desta atualização.</p>"
+        "</div><script>"
+        "const cliques = " + json.dumps(clicks) + ";"
+        "const iframe = document.getElementById('pagina');"
+        "const canvas = document.getElementById('calor');"
+        "function desenhar() {"
+        "  if (!iframe || !canvas) return;"
+        "  try {"
+        "    const doc = iframe.contentDocument;"
+        "    const h = Math.max(doc.documentElement.scrollHeight,"
+        "                       doc.body ? doc.body.scrollHeight : 0);"
+        "    iframe.style.height = h + 'px';"
+        "    canvas.width = iframe.clientWidth; canvas.height = h;"
+        "    canvas.style.width = iframe.clientWidth + 'px';"
+        "    canvas.style.height = h + 'px';"
+        "  } catch (e) { return; }"
+        "  const ctx = canvas.getContext('2d');"
+        "  ctx.clearRect(0, 0, canvas.width, canvas.height);"
+        "  const r = Math.max(24, canvas.width * 0.045);"
+        "  cliques.forEach(function (c) {"
+        "    const x = c[0] / 100 * canvas.width, y = c[1] / 100 * canvas.height;"
+        "    const g = ctx.createRadialGradient(x, y, 0, x, y, r);"
+        "    g.addColorStop(0, 'rgba(255,0,0,0.35)');"
+        "    g.addColorStop(0.5, 'rgba(255,140,0,0.22)');"
+        "    g.addColorStop(1, 'rgba(255,200,0,0)');"
+        "    ctx.fillStyle = g;"
+        "    ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832); ctx.fill();"
+        "  });"
+        "}"
+        "if (iframe) { iframe.addEventListener('load', function () {"
+        "  desenhar(); setTimeout(desenhar, 800); setTimeout(desenhar, 2500); }); }"
+        "window.addEventListener('resize', desenhar);"
         "</script></body></html>"
     )
     return html
